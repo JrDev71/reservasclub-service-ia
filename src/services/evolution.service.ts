@@ -27,6 +27,10 @@ export const criarInstancia = async (
     process.env.WEBHOOK_URL ||
     "http://host.docker.internal:3001/evolution/webhook";
 
+  const cleanNumber = numberForPairing
+    ? numberForPairing.replace(/\D/g, "")
+    : undefined;
+
   try {
     console.log(
       `[DEBUG Evolution] Tentando criar/reciclar instância: ${instanceName}`,
@@ -34,7 +38,7 @@ export const criarInstancia = async (
 
     const payload: any = {
       instanceName: instanceName,
-      qrcode: !numberForPairing,
+      qrcode: !cleanNumber,
       integration: "WHATSAPP-BAILEYS",
       webhook: {
         enabled: true,
@@ -45,15 +49,15 @@ export const criarInstancia = async (
       },
     };
 
-    if (numberForPairing) {
-      payload.number = numberForPairing.replace(/\D/g, "");
+    if (cleanNumber) {
+      payload.number = cleanNumber;
       payload.pairingCode = true;
     }
 
     const response = await evolutionClient.post("/instance/create", payload);
     return response.data;
   } catch (error: any) {
-    // ♻️ A MÁGICA DA RECICLAGEM: Se já existe (403), não deleta para não quebrar o banco! Só desloga.
+    // ♻️ A MÁGICA DA RECICLAGEM: Se já existe (403), faz LOGOUT para derrubar sessão antiga sem apagar banco
     const isAlreadyInUse =
       error.response?.status === 403 ||
       error.response?.data?.message?.[0]?.includes("already in use");
@@ -63,18 +67,17 @@ export const criarInstancia = async (
         `[DEBUG Evolution] ♻️ Instância ${instanceName} já existe no banco. Reciclando sessão...`,
       );
       try {
-        // Fazemos apenas o LOGOUT para derrubar a conexão no WhatsApp sem apagar os históricos do banco
         await evolutionClient.delete(`/instance/logout/${instanceName}`);
         await delay(2000); // Dá 2s pro Baileys desligar o motor em paz
       } catch (e) {
-        // Se der erro no logout, é porque ela já está desconectada. Segue o jogo!
+        // Se já estiver desconectada, segue o fluxo
       }
 
       if (process.env.WEBHOOK_URL) {
         await configurarWebhook(instanceName, webhookUrl).catch(() => {});
       }
 
-      return { recycled: true }; // Retorna avisando ao controller que essa instância foi reciclada
+      return { recycled: true };
     }
 
     console.error(
@@ -113,7 +116,6 @@ export const conectarInstanciaComCodigo = async (
       `[DEBUG Evolution] Solicitando Pairing Code para: ${instanceName} / Número: ${cleanNumber}`,
     );
 
-    // 🔥 ROTA CORRIGIDA DA V2: Apenas GET passando o número na query
     const response = await evolutionClient.get(
       `/instance/connect/${instanceName}?number=${cleanNumber}`,
     );
@@ -133,7 +135,6 @@ export const abortarConexaoInstancia = async (instanceName: string) => {
     console.log(
       `[Evolution API] 🛑 Executando obliteração segura para: ${instanceName}`,
     );
-    // Trocado de DELETE para LOGOUT para não estourar a Foreign Key do PostgreSQL na v2
     await evolutionClient.delete(`/instance/logout/${instanceName}`);
   } catch (error: any) {
     console.log(
