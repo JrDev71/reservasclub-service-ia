@@ -7,11 +7,25 @@ import {
   conectarInstanciaComCodigo,
 } from "../services/evolution.service";
 
+const CANCELLATION_TIMEOUT_MS = 120000; // 120000 ms = 2 minutos
+const activeCancellationTimers = new Map<string, NodeJS.Timeout>();
+
+const limparCronometroCancelamento = (instanceName: string) => {
+  const existingTimer = activeCancellationTimers.get(instanceName);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    activeCancellationTimers.delete(instanceName);
+  }
+};
+
 // ============================================================================
 // 🕰️ FUNÇÃO AUXILIAR: A GUILHOTINA SUAVE DE 2 MINUTOS (120 SEGUNDOS)
 // ============================================================================
 const iniciarCronometroCancelamento = (instanceName: string) => {
-  setTimeout(async () => {
+  limparCronometroCancelamento(instanceName);
+
+  const timer = setTimeout(async () => {
+    activeCancellationTimers.delete(instanceName);
     try {
       const instancia = await prisma.whatsappInstance.findUnique({
         where: { instanceName },
@@ -50,7 +64,9 @@ const iniciarCronometroCancelamento = (instanceName: string) => {
         error.message,
       );
     }
-  }, 120000); // 👈 TEMPO ATUALIZADO AQUI (120000 ms = 2 minutos)
+  }, CANCELLATION_TIMEOUT_MS); // 👈 TEMPO ATUALIZADO AQUI (120000 ms = 2 minutos)
+
+  activeCancellationTimers.set(instanceName, timer);
 };
 
 // ============================================================================

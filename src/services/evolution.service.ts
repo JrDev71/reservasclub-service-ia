@@ -23,14 +23,14 @@ export const criarInstancia = async (
   instanceName: string,
   numberForPairing?: string,
 ) => {
+  const webhookUrl =
+    process.env.WEBHOOK_URL ||
+    "http://host.docker.internal:3001/evolution/webhook";
+
   try {
     console.log(
       `[DEBUG Evolution] Tentando criar/reciclar instância: ${instanceName}`,
     );
-
-    const webhookUrl =
-      process.env.WEBHOOK_URL ||
-      "http://host.docker.internal:3001/evolution/webhook";
 
     const payload: any = {
       instanceName: instanceName,
@@ -69,6 +69,11 @@ export const criarInstancia = async (
       } catch (e) {
         // Se der erro no logout, é porque ela já está desconectada. Segue o jogo!
       }
+
+      if (process.env.WEBHOOK_URL) {
+        await configurarWebhook(instanceName, webhookUrl).catch(() => {});
+      }
+
       return { recycled: true }; // Retorna avisando ao controller que essa instância foi reciclada
     }
 
@@ -177,7 +182,7 @@ export const enviarMensagemWhatsApp = async (
     return response.data;
   } catch (error: any) {
     console.error(
-      `[Evolution API] Erro ao enviar mensagem para ${number}:`,
+      `[Evolution API] Erro ao enviar mensagem para ${number} (status ${error.response?.status || "sem status"}):`,
       error.response?.data || error.message,
     );
   }
@@ -219,7 +224,7 @@ export const enviarMediaWhatsApp = async (
     return response.data;
   } catch (error: any) {
     console.error(
-      `[Evolution API] Erro ao enviar mídia (${type}) para ${number}:`,
+      `[Evolution API] Erro ao enviar mídia (${type}) para ${number} (status ${error.response?.status || "sem status"}):`,
       error.response?.data || error.message,
     );
   }
