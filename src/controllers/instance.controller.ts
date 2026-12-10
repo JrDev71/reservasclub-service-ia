@@ -18,6 +18,23 @@ const limparCronometroCancelamento = (instanceName: string) => {
   }
 };
 
+const extrairPairingCode = (data: any): string | null => {
+  const raw =
+    data?.pairingCode ||
+    data?.qrcode?.pairingCode ||
+    data?.data?.pairingCode ||
+    null;
+
+  if (!raw || typeof raw !== "string") return null;
+
+  // Garante que não é payload de QR Code (que contém vírgula ou '@')
+  if (raw.includes(",") || raw.includes("@") || raw.length > 12) {
+    return null;
+  }
+
+  return raw.trim();
+};
+
 // ============================================================================
 // 🕰️ FUNÇÃO AUXILIAR: A GUILHOTINA SUAVE DE 2 MINUTOS (120 SEGUNDOS)
 // ============================================================================
@@ -39,7 +56,6 @@ const iniciarCronometroCancelamento = (instanceName: string) => {
           `[Timer] ⏰ 2 minutos passaram. Conexão não concluída para ${instanceName}.`,
         );
 
-        // Em vez de obliterar e quebrar o DB, a gente só desloga pra parar o motor
         const EVOLUTION_API_URL =
           process.env.EVOLUTION_API_URL || "http://localhost:8080";
         const EVOLUTION_API_KEY = process.env.EVOLUTION_API_KEY || "";
@@ -64,7 +80,7 @@ const iniciarCronometroCancelamento = (instanceName: string) => {
         error.message,
       );
     }
-  }, CANCELLATION_TIMEOUT_MS); // 👈 TEMPO ATUALIZADO AQUI (120000 ms = 2 minutos)
+  }, CANCELLATION_TIMEOUT_MS);
 
   activeCancellationTimers.set(instanceName, timer);
 };
@@ -86,12 +102,10 @@ export const createNightclubInstance = async (req: Request, res: Response) => {
     const instanceName = `balada_${nightclub.slug}`;
     console.log(`\n[Instance] Iniciando fluxo de Criação: ${instanceName}`);
 
-    // Cria ou Recicla a instância
     const evolutionResponse = await criarInstancia(instanceName);
 
     let qrCodeBase64 = evolutionResponse?.qrcode?.base64 || null;
 
-    // Se ela foi reciclada, o QR Code não vem na criação, temos que buscar manual na rota connect
     if (evolutionResponse?.recycled || !qrCodeBase64) {
       console.log(`[Instance] Buscando QR Code na instância reciclada...`);
       const connectRes = await conectarInstancia(instanceName);
@@ -143,7 +157,6 @@ export const connectNightclubInstance = async (req: Request, res: Response) => {
       `\n[Instance] 🔄 Iniciando Fluxo de QR Code para: ${instanceName}`,
     );
 
-    // Cria ou Recicla a instância
     const evolutionResponse = await criarInstancia(instanceName);
 
     let qrCodeBase64 = evolutionResponse?.qrcode?.base64 || null;
@@ -198,17 +211,10 @@ export const connectNightclubWithCode = async (req: Request, res: Response) => {
       `\n[Instance] 🔢 Iniciando Pairing Code para: ${instanceName} / Número: ${number}`,
     );
 
-    // Cria ou Recicla a instância enviando o número no payload
     const evolutionResponse = await criarInstancia(instanceName, number);
 
-    // Captura o código numérico no retorno da criação (caso venha rápido)
-    let pairingCode =
-      evolutionResponse?.pairingCode ||
-      evolutionResponse?.code ||
-      evolutionResponse?.qrcode?.code ||
-      null;
+    let pairingCode = extrairPairingCode(evolutionResponse);
 
-    // 🔥 4. A RESPIRAÇÃO: Se não vier o código na hora, espera o Baileys esquentar
     if (evolutionResponse?.recycled || !pairingCode) {
       console.log(
         "[Instance] ⏱️ Aguardando motor do Baileys iniciar (5s) para gerar o código...",
@@ -219,23 +225,20 @@ export const connectNightclubWithCode = async (req: Request, res: Response) => {
         "[Instance] Forçando busca manual do código após aquecimento...",
       );
       const codeRes = await conectarInstanciaComCodigo(instanceName, number);
-      pairingCode =
-        codeRes?.pairingCode || codeRes?.code || codeRes?.qrcode?.code;
+      pairingCode = extrairPairingCode(codeRes);
 
-      // Se a Evolution estiver lenta, tenta uma última vez depois de mais 3 segundos
       if (!pairingCode) {
         console.log("[Instance] ⏱️ Segunda tentativa de busca (3s)...");
         await new Promise((resolve) => setTimeout(resolve, 3000));
         const codeRes2 = await conectarInstanciaComCodigo(instanceName, number);
-        pairingCode =
-          codeRes2?.pairingCode || codeRes2?.code || codeRes2?.qrcode?.code;
+        pairingCode = extrairPairingCode(codeRes2);
       }
     }
 
     if (!pairingCode) {
       console.error(`[CRÍTICO] Evolution não gerou o código de 8 dígitos!`);
       throw new Error(
-        "Evolution não retornou o código. Verifique se o número possui WhatsApp ativo e se o DDD está correto.",
+        "Evolution não retornou o código de pareamento. Verifique se o número possui WhatsApp ativo e se o DDD está correto.",
       );
     }
 
