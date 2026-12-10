@@ -1,25 +1,25 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { Content, GoogleGenerativeAI, Part } from "@google/generative-ai";
 import axios from "axios";
 import { prisma } from "../lib/prisma";
-import { buildSystemContext } from "../utils/prompt-builder"; // 👈 Importamos o cozinheiro
-import { ReservationService } from "./reservation-service"; // 👈 Importamos as regras de negócio
+import { buildSystemContext } from "../utils/prompt-builder";
+import { ReservationService } from "./reservation-service";
 
 export class GeminiService {
   private genAI: GoogleGenerativeAI;
-  private reservationService: ReservationService; // 👈 Instanciamos o serviço
+  private reservationService: ReservationService;
   private readonly MAIN_API_URL =
     process.env.MAIN_API_URL || "http://localhost:3000";
   private readonly MAIN_API_TOKEN = process.env.MAIN_API_TOKEN;
 
   private fallbackModels = [
-    "gemini-3.5-flash", // 🚀 A estrela principal: O modelo Flash atual mais inteligente e rápido.
-    "gemini-3.1-flash-lite",
     "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
   ];
 
   constructor() {
     this.genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
-    this.reservationService = new ReservationService(); // 👈 Iniciamos a ferramenta
+    this.reservationService = new ReservationService();
   }
 
   private tools = [
@@ -66,7 +66,7 @@ export class GeminiService {
               "customerEmail",
               "date",
               "spaceName",
-              "isBirthday", // Exigimos que a IA sempre envie essa flag
+              "isBirthday",
             ],
           },
         },
@@ -120,7 +120,6 @@ export class GeminiService {
         return null;
       }
 
-      // 🍔 AQUI CHAMAMOS O CONSTRUTOR DE PROMPTS EXTERNO
       const systemContext = buildSystemContext(nightclub);
 
       const rawHistory = await prisma.aiMemory.findMany({
@@ -131,8 +130,8 @@ export class GeminiService {
 
       rawHistory.reverse();
 
-      let formattedHistory = rawHistory.map((m: any) => ({
-        role: m.role === "assistant" ? "model" : m.role,
+      const formattedHistory: Content[] = rawHistory.map((m: any) => ({
+        role: m.role === "assistant" || m.role === "model" ? "model" : "user",
         parts: [{ text: m.content }],
       }));
 
@@ -155,19 +154,21 @@ export class GeminiService {
             tools: this.tools as any,
           });
 
-          const chat = model.startChat({ history: formattedHistory });
+          const contents: Content[] = [
+            ...formattedHistory,
+            { role: "user", parts: [{ text: message }] },
+          ];
 
-          let result = await chat.sendMessage(message);
+          let result = await model.generateContent({ contents });
           let chatResponse = result.response;
           let call = chatResponse.functionCalls()?.[0];
-          let finalResponseText = chatResponse.text() || "";
+          let finalResponseText = "";
 
           while (call) {
             console.log(`[${requestId}] 🛠️ IA usou: ${call.name}`);
             const args: any = call.args;
             let functionResult = "";
 
-            // 🧰 AQUI CHAMAMOS O SERVIÇO DE RESERVAS
             if (call.name === "get_available_spaces") {
               functionResult = await this.reservationService.getAvailableSpaces(
                 nightclubId,
@@ -183,7 +184,6 @@ export class GeminiService {
                   customerPhone,
                 );
             } else if (call.name === "check_reservation_status") {
-              // 🔍 Executa a busca da reserva existente para evitar Overbooking
               functionResult =
                 await this.reservationService.checkReservationStatus(
                   nightclubId,
@@ -192,24 +192,34 @@ export class GeminiService {
                 );
             }
 
-            const nextStep = await chat.sendMessage([
-              {
-                functionResponse: {
-                  name: call.name,
-                  response: { content: functionResult },
-                },
-              },
-            ]);
+            const modelParts = chatResponse.candidates?.[0]?.content?.parts || [
+              { functionCall: call } as Part,
+            ];
 
+            contents.push({
+              role: "model",
+              parts: modelParts,
+            });
+
+            contents.push({
+              role: "user",
+              parts: [
+                {
+                  functionResponse: {
+                    name: call.name,
+                    response: { content: functionResult },
+                  },
+                },
+              ],
+            });
+
+            const nextStep = await model.generateContent({ contents });
             chatResponse = nextStep.response;
             call = chatResponse.functionCalls()?.[0];
-
-            if (!call) {
-              finalResponseText = chatResponse.text();
-            }
           }
 
-          // Salva histórico no banco
+          finalResponseText = chatResponse.text() || "";
+
           await prisma.aiMemory.createMany({
             data: [
               { nightclubId, customerPhone, role: "user", content: message },

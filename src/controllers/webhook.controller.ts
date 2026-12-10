@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import QRCode from "qrcode";
 import { enviarMediaWhatsApp } from "../services/evolution.service";
 import { prisma } from "../lib/prisma";
 import { GeminiService } from "../services/gemini.service";
@@ -15,6 +16,40 @@ const lastQrCodeUpdate = new Map<string, number>();
 const lastMainApiNotify = new Map<string, { status: string; time: number }>();
 
 const MAIN_API_NOTIFY_COOLDOWN_MS = 15000;
+
+async function normalizeQrCodeImage(body: any): Promise<string | null> {
+  const rawCode =
+    body?.data?.qrcode?.code || body?.data?.code || body?.qrcode?.code || null;
+
+  if (typeof rawCode === "string" && rawCode.trim().length > 0) {
+    try {
+      return await QRCode.toDataURL(rawCode.trim(), {
+        errorCorrectionLevel: "M",
+        margin: 4,
+        width: 512,
+        color: {
+          dark: "#000000",
+          light: "#FFFFFF",
+        },
+      });
+    } catch {
+      // Se falhar ao gerar a partir de rawCode, tenta o base64 enviado
+    }
+  }
+
+  const rawBase64 =
+    body?.data?.qrcode?.base64 || body?.data?.base64 || body?.qrcode?.base64;
+
+  if (typeof rawBase64 === "string" && rawBase64.trim().length > 0) {
+    const trimmed = rawBase64.trim();
+    if (trimmed.startsWith("data:image/")) {
+      return trimmed;
+    }
+    return `data:image/png;base64,${trimmed}`;
+  }
+
+  return null;
+}
 
 async function notifyMainApiStatus(
   instanceName: string,
@@ -67,7 +102,7 @@ const tagToDbKeyMap: Record<string, string> = {
   "[ENVIAR_FLYER_SABADO]": "satFlyer",
   "[ENVIAR_FLYER_DOMINGO]": "sunFlyer",
   "[ENVIAR_VIDEO_ANIVERSARIO]": "birthdayVideo",
-  "[ENVIAR_MAPA]": "mapUrl", // O mapa fica na raiz do Nightclub, tratamos ele como exceção
+  "[ENVIAR_MAPA]": "mapUrl",
 };
 
 export const handleEvolutionWebhook = async (req: Request, res: Response) => {
@@ -77,12 +112,10 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
   ).toLowerCase();
   const instanceName = String(body.instance || "").trim();
 
-  // Responder 200 OK IMEDIATAMENTE para a Evolution não dar timeout e parar de spammar
   res.status(200).send("Processing");
 
   if (!instanceName) return;
 
-  // Apenas avisa que o evento bateu, sem cuspir o payload inteiro
   if (eventName !== "messages.upsert") {
     console.log(`[Webhook] Evento de sistema recebido: ${eventName}`);
   }
@@ -159,9 +192,9 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
       const lastUpdate = lastQrCodeUpdate.get(instanceName) || 0;
       if (Date.now() - lastUpdate < 5000) return;
 
-      const base64 = body.data?.qrcode?.base64 || body.data?.base64;
+      const qrImage = await normalizeQrCodeImage(body);
 
-      if (base64) {
+      if (qrImage) {
         lastQrCodeUpdate.set(instanceName, Date.now());
         const checkInstance = await prisma.whatsappInstance.findUnique({
           where: { instanceName },
@@ -180,7 +213,7 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
           );
           await prisma.whatsappInstance.update({
             where: { instanceName },
-            data: { qrCode: base64, status: "QRCODE" },
+            data: { qrCode: qrImage, status: "QRCODE" },
           });
         }
       }
@@ -204,7 +237,6 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
 
     const customerJid = messageData.key.remoteJid;
 
-    // 🛑 MÁGICA ACONTECENDO AQUI: BLOQUEIO DE GRUPOS E STATUS
     if (
       customerJid &&
       (customerJid.includes("@g.us") || customerJid.includes("broadcast"))
@@ -212,7 +244,7 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
       console.log(
         `[IGNORE] 🚫 Mensagem de grupo/status ignorada: ${customerJid}`,
       );
-      return; // Para a execução aqui mesmo!
+      return;
     }
 
     const textMessage =
@@ -221,7 +253,6 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
 
     if (!textMessage || !customerJid) return;
 
-    // 👇 LOG LIMPO DA MENSAGEM RECEBIDA 👇
     console.log(`\n======================================================`);
     console.log(`📥 [NOVA MENSAGEM] De: ${customerJid}`);
     console.log(`💬 [TEXTO]: "${textMessage}"`);
@@ -234,9 +265,6 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
 
     if (!whatsappInstance) return;
 
-    // =======================================================================
-    // 🩹 AUTO-CURA DO BANCO DE DADOS
-    // =======================================================================
     if (whatsappInstance.status !== "CONNECTED") {
       console.log(
         `[Sentinela] 🩹 Auto-cura ativada: Mensagem recebida, forçando status do banco para CONNECTED.`,
@@ -267,7 +295,6 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
       textMessage,
     );
 
-    // 👇 LOG LIMPO DA RESPOSTA DA IA 👇
     if (aiResponse) {
       console.log(`\n======================================================`);
       console.log(`🤖 [RESPOSTA DA IA] Para: ${customerJid}`);
@@ -275,40 +302,30 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
       console.log(`======================================================\n`);
     }
 
-    // =======================================================================
-    // 📩 ENVIO DA RESPOSTA E INTERCEPTAÇÃO UNIVERSAL DE MÍDIA
-    // =======================================================================
     if (aiResponse) {
       let finalResponse = aiResponse;
       let mediaUrlParaEnviar: string | null = null;
       let mediaCaption = "";
-      let isVideo = false; // Controle para saber se é vídeo
+      let isVideo = false;
 
-      // 1. Procura se a IA usou ALGUMA das tags mapeadas no nosso dicionário
       const tagEncontrada = Object.keys(tagToDbKeyMap).find((tag) =>
         finalResponse.includes(tag),
       );
 
       if (tagEncontrada) {
-        // 2. Remove a tag para o cliente não ler o código fantasma
         finalResponse = finalResponse.replace(tagEncontrada, "").trim();
 
         const dbKey = tagToDbKeyMap[tagEncontrada];
-
-        // Define se a mídia atual é vídeo (Tag de aniversário)
         isVideo = tagEncontrada === "[ENVIAR_VIDEO_ANIVERSARIO]";
 
-        // 3. Puxa a URL correspondente (O Mapa vem de um lugar, os Flyers de outro)
         if (dbKey === "mapUrl") {
           mediaUrlParaEnviar = whatsappInstance.nightclub?.mapUrl || null;
           mediaCaption = `📍 Mapa de Setores - ${whatsappInstance.nightclub?.name}`;
         } else {
-          // Extrai o objeto JSON das mídias
           const mediaLinks =
             (aiAgent.mediaLinks as Record<string, string>) || {};
           mediaUrlParaEnviar = mediaLinks[dbKey] || null;
 
-          // Legenda personalizada se for Aniversário ou Flyer
           mediaCaption =
             tagEncontrada === "[ENVIAR_VIDEO_ANIVERSARIO]"
               ? `🎂 Promoção de Aniversário - ${whatsappInstance.nightclub?.name}`
@@ -316,13 +333,11 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
         }
       }
 
-      // 4. Envia o texto da resposta normalmente (agora sem a tag)
       if (finalResponse.length > 0) {
         const formattedResponse = formatForWhatsApp(finalResponse);
         await sendToWhatsApp(instanceName, customerJid, formattedResponse);
       }
 
-      // 5. Se a tag foi ativada, dispara a mídia logo em seguida
       if (tagEncontrada) {
         if (mediaUrlParaEnviar) {
           console.log(
@@ -335,7 +350,7 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
               customerJid,
               mediaUrlParaEnviar!,
               mediaCaption,
-              isVideo ? "video" : "image", // Agora passamos o tipo correto aqui
+              isVideo ? "video" : "image",
             );
           }, 1500);
         } else {
@@ -343,7 +358,6 @@ export const handleEvolutionWebhook = async (req: Request, res: Response) => {
             `[Webhook] ⚠️ Gatilho '${tagEncontrada}' acionado, mas a URL estava vazia no banco.`,
           );
 
-          // Fallback elegante se o banco retornar nulo pra mídia
           const msgSemMidia =
             tagEncontrada === "[ENVIAR_MAPA]"
               ? "Poxa, peço desculpas, mas no momento estou sem a foto do nosso mapa por aqui! 😕 Mas posso te explicar como funcionam os setores, qual você prefere?"
